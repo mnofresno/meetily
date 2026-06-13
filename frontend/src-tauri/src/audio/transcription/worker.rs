@@ -5,6 +5,7 @@
 use super::engine::TranscriptionEngine;
 use super::provider::TranscriptionError;
 use crate::audio::AudioChunk;
+use crate::scoring::{ScoringManager, InsightUpdate};
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -36,6 +37,8 @@ pub struct TranscriptUpdate {
     pub audio_start_time: f64, // Seconds from recording start (e.g., 125.3)
     pub audio_end_time: f64,   // Seconds from recording start (e.g., 128.6)
     pub duration: f64,          // Segment duration in seconds (e.g., 3.3)
+    // INTERVIEW GUARD: Scoring results
+    pub insights: Option<InsightUpdate>,
 }
 
 // NOTE: get_transcript_history and get_recording_meeting_name functions
@@ -106,8 +109,25 @@ pub fn start_transcription_task<R: Runtime>(
                         "✅ Worker {} pre-validation: {} model '{}' is loaded and ready",
                         worker_id, engine_name, current_model
                     );
+                }
+
+                let mut scoring_manager = ScoringManager::new();
+                // Attempt to load similarity model if available
+                // We'll check for models in the app data dir or common cache
+                // For now, we'll try to find where we found them earlier or use a sensible default
+                let model_path = "/Users/mariano.fresno/interview_guard/models/minilm.onnx";
+                let tokenizer_path = "/Users/mariano.fresno/.cache/huggingface/hub/models--sentence-transformers--all-MiniLM-L6-v2/snapshots/c9745ed1d9f207416be6d2e6f8de32d1f16199bf/tokenizer.json";
+                
+                if std::path::Path::new(model_path).exists() && std::path::Path::new(tokenizer_path).exists() {
+                    match crate::scoring::SimilarityScorer::new(model_path, tokenizer_path) {
+                        Ok(sim) => {
+                            info!("✅ Worker {} loaded SimilarityScorer successfully", worker_id);
+                            scoring_manager.set_similarity(sim);
+                        }
+                        Err(e) => warn!("⚠️ Worker {} failed to load SimilarityScorer: {}", worker_id, e),
+                    }
                 } else {
-                    warn!("⚠️ Worker {} pre-validation: {} model not loaded - chunks may be skipped", worker_id, engine_name);
+                    warn!("⚠️ Worker {} similarity models not found, skipping SimilarityScorer", worker_id);
                 }
 
                 loop {
@@ -203,21 +223,26 @@ pub fn start_transcription_task<R: Runtime>(
                                         // The recording_commands module listens to these events and saves them
                                         // This decouples the transcription worker from direct RECORDING_MANAGER access
 
-                                        // Emit transcript update with NEW recording-relative timestamps
+                                         let insights = if is_partial { 
+                                             None 
+                                         } else {
+                                             Some(scoring_manager.process_text(&transcript, chunk_duration as f32))
+                                         };
 
-                                        let update = TranscriptUpdate {
-                                            text: transcript,
-                                            timestamp: format_current_timestamp(), // Wall-clock for reference
-                                            source: "Audio".to_string(),
-                                            sequence_id,
-                                            chunk_start_time: chunk_timestamp, // Legacy compatibility
-                                            is_partial,
-                                            confidence: confidence_opt.unwrap_or(0.85), // Default for providers without confidence
-                                            // NEW: Recording-relative timestamps for sync
-                                            audio_start_time,
-                                            audio_end_time,
-                                            duration: chunk_duration,
-                                        };
+                                         let update = TranscriptUpdate {
+                                             text: transcript,
+                                             timestamp: format_current_timestamp(), // Wall-clock for reference
+                                             source: "Audio".to_string(),
+                                             sequence_id,
+                                             chunk_start_time: chunk_timestamp, // Legacy compatibility
+                                             is_partial,
+                                             confidence: confidence_opt.unwrap_or(0.85), // Default for providers without confidence
+                                             // NEW: Recording-relative timestamps for sync
+                                             audio_start_time,
+                                             audio_end_time,
+                                             duration: chunk_duration,
+                                             insights,
+                                         };
 
                                         if let Err(e) = app_clone.emit("transcript-update", &update)
                                         {
